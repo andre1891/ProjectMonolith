@@ -2705,6 +2705,21 @@ namespace Hooking {
         }
     }
 
+    // StealBotDeckForHumans needs a hero for every player and the gems of every shadow bot.
+    bool ReadyToStealBotDecks() {
+        auto& connections = Networking::GetNetDriver()->ClientConnections;
+        for (int i = 0; i < connections.Count(); i++) {
+            UNetConnection* conn = connections[i];
+            if (!conn || !conn->PlayerController || !conn->PlayerController->Pawn) return false;
+        }
+        for (AOrionAIBot* SBot : ShadowBots) {
+            if (!IsValidUE4Object(SBot) || !IsValidUE4Object(SBot->PlayerState)) return false;
+            UOrionItemizationComponent* Deck = reinterpret_cast<AOrionPlayerState_Game*>(SBot->PlayerState)->ItemizationComponent;
+            if (!IsValidUE4Object(Deck) || Deck->AllGems.NumElements == 0) return false;
+        }
+        return true;
+    }
+
     void StealBotDeckForHumans() {
         std::cout << "[HOST] Robin Hood Hack: Finale Version (Karten-Duplikate ERLAUBT, Gem-Filter AKTIV, UI & GRAUER-SLOT FIX!)" << std::endl;
 
@@ -4503,9 +4518,10 @@ namespace Hooking {
                     }
                 }
 
-                if (automationTimer >= 20.0f && !frankensteinTriggered) {
+                // The client loads its HUD only after it has cards, so hand them over as soon as possible (20 s at the latest).
+                if (!frankensteinTriggered && (automationTimer >= 20.0f || ReadyToStealBotDecks())) {
                     frankensteinTriggered = true;
-                    std::cout << "[HOST] Automatik (20s): Ernte Karten von Schatten-Bots..." << std::endl;
+                    std::cout << "[HOST] Automatik (" << automationTimer << " s): Ernte Karten von Schatten-Bots..." << std::endl;
                     Hooking::ProcInGameThread(StealBotDeckForHumans);
                 }
 
