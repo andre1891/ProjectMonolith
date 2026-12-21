@@ -190,6 +190,43 @@ namespace SDKUtils {
         return UObject::FindObjects<T>().back();
     }
 
+    struct NamedObject { std::string fullName; EClassCastFlags type; UObject** out; };
+
+    template <typename T>
+    NamedObject Named(const char* fullName, T*& out, EClassCastFlags type = EClassCastFlags::None) {
+        return { fullName, type, reinterpret_cast<UObject**>(&out) };
+    }
+    inline NamedObject NamedClass(const char* fullName, UClass*& out) { return Named(fullName, out, EClassCastFlags::Class); }
+
+    // Same result as one UObject::FindObject per entry (first match wins, already set pointers are kept), but in a
+    // single pass. FindObject builds the full name of every object up to the match, ~0.15 s per lookup; this builds it
+    // only for objects whose own name matches. Names ending in _<number> are not supported (FName stores those apart).
+    inline void FindAll(const char* what, const std::vector<NamedObject>& wanted) {
+        const ULONGLONG startMs = GetTickCount64();
+        std::unordered_multimap<std::string, const NamedObject*> open;
+        for (const NamedObject& w : wanted)
+            if (!*w.out) open.emplace(w.fullName.substr(w.fullName.find_last_of(" .") + 1), &w);
+
+        const int total = UObject::GObjects->Num();
+        for (int i = 0; i < total && !open.empty(); ++i) {
+            UObject* object = UObject::GObjects->GetByIndex(i);
+            if (!object || !object->Class || object->Name.Number != 0) continue;
+            auto range = open.equal_range(object->GetName());
+            if (range.first == range.second) continue;
+            const std::string fullName = object->GetFullName();
+            for (auto it = range.first; it != range.second; ) {
+                if (object->HasTypeFlag(it->second->type) && it->second->fullName == fullName) {
+                    *it->second->out = object;
+                    it = open.erase(it);
+                } else ++it;
+            }
+        }
+        std::cout << "[LOOKUP] " << what << ": " << wanted.size() - open.size() << "/" << wanted.size() << " found in "
+                  << GetTickCount64() - startMs << " ms";
+        for (const auto& missing : open) std::cout << " | missing: " << missing.second->fullName;
+        std::cout << std::endl;
+    }
+
 }
 
 
@@ -3438,7 +3475,8 @@ namespace Hooking {
                 if (availableSlots < 0) availableSlots = 0;
                 if (availableSlots > 0) {
                     std::cout << "[HOST] Spawne " << availableSlots << " Schatten-Bots (Netzwerk-Sicher)..." << std::endl;
-                    UFunction* SetIgnoreFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.K2_SetIgnoreEnemies");
+                    UFunction* SetIgnoreFunc = nullptr;
+                    SDKUtils::FindAll("bot fill", { SDKUtils::Named("Function OrionGame.OrionAIBot.K2_SetIgnoreEnemies", SetIgnoreFunc) });
 
                     UOrionHeroData* allCardsHero = nullptr;
                     {
@@ -4465,13 +4503,18 @@ namespace Hooking {
                         skyTickTimer = 0.0f;
                     static UFunction* setLocFunc = nullptr;
                     static UFunction* setCollisionFunc = nullptr;
-                    static UFunction* setDamagedFunc = nullptr;
                     static UFunction* setHiddenFunc = nullptr;
 
-                    if (!setLocFunc) setLocFunc = UObject::FindObject<UFunction>("Function Engine.Actor.K2_SetActorLocation");
-                    if (!setCollisionFunc) setCollisionFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetActorEnableCollision");
-                    if (!setDamagedFunc) setDamagedFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetCanBeDamaged");
-                    if (!setHiddenFunc) setHiddenFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetActorHiddenInGame");
+                    // Look these up once only; repeating a failed lookup every 0.25 s stalled the server.
+                    // (Engine.Actor.SetCanBeDamaged is not used: it does not exist in this engine version.)
+                    static bool shadowFuncsLookedUp = false;
+                    if (!shadowFuncsLookedUp) {
+                        shadowFuncsLookedUp = true;
+                        SDKUtils::FindAll("shadow bots", {
+                            SDKUtils::Named("Function Engine.Actor.K2_SetActorLocation", setLocFunc),
+                            SDKUtils::Named("Function Engine.Actor.SetActorEnableCollision", setCollisionFunc),
+                            SDKUtils::Named("Function Engine.Actor.SetActorHiddenInGame", setHiddenFunc) });
+                    }
 
                     int shadowIndex = 0;
                     for (AOrionAIBot* SBot : ShadowBots) {
@@ -4494,7 +4537,6 @@ namespace Hooking {
 
                                 bool bFalse = false;
                                 bool bTrue = true;
-                                if (setDamagedFunc) CurrentPawn->ProcessEvent(setDamagedFunc, &bFalse);
                                 if (setCollisionFunc) CurrentPawn->ProcessEvent(setCollisionFunc, &bFalse);
                                 if (setHiddenFunc) CurrentPawn->ProcessEvent(setHiddenFunc, &bTrue);
                             }
@@ -4520,6 +4562,52 @@ namespace Hooking {
 
                     ServerConfig::LoadFromFile();
 
+                    UFunction* fnConvName = nullptr;
+                    UFunction* fnEvalCurve = nullptr;
+                    UClass* CommanderClass = nullptr;
+                    UClass* PlaybookClass = nullptr;
+                    SDKUtils::FindAll("bot code", {
+                        SDKUtils::Named("Function OrionGame.OrionChar.GetHealth", getHealthFunc),
+                        SDKUtils::Named("Function OrionGame.OrionChar.GetMaxHealth", getMaxHealthFunc),
+                        SDKUtils::Named("Function OrionGame.OrionAIBot.IsSafeToRecall", IsSafeToRecallFunc),
+                        SDKUtils::Named("Function OrionGame.OrionAIBot.PlaceWard", PlaceWardFunc),
+                        SDKUtils::Named("Function AIModule.AIController.StopMovement", StopMovementFunc),
+                        SDKUtils::Named("Function OrionGame.OrionAIBot.K2_IsSafeToApproachOffensiveLaneGoal", IsSafeFunc),
+                        SDKUtils::Named("Function AIModule.AIController.MoveToActor", MoveFunc),
+                        SDKUtils::Named("Function Engine.Controller.StopMovement", MeleeLockbreakStopFn),
+                        SDKUtils::Named("Function OrionGame.BotObjective_WholeLane.AttackTower", AttackTowerFunc),
+                        SDKUtils::Named("Function OrionGame.BotObjective_WholeLane.DefendTower", DefendTowerFunc),
+                        SDKUtils::Named("Function OrionGame.BotObjective_AttackJungleCamp.ClearCamp", ClearCampFunc),
+                        SDKUtils::Named("Function OrionGame.BotObjective_AttackJungleCamp.GroupAttackCamp", GroupAttackCampFunc),
+                        SDKUtils::Named("Function OrionGame.BotObjective_WholeLane.TowerObjective", TowerObjectiveFunc),
+                        SDKUtils::Named("BotObjective_Recall Default__BotObjective_Recall", RecallCDO),
+                        SDKUtils::Named("Function OrionGame.BotObjective_Recall.GoldRecall", GoldRecallFunc),
+                        SDKUtils::Named("Function OrionGame.OrionAIBot.K2_IsInsideTurret", IsInsideTurretFunc),
+                        SDKUtils::Named("BotObjective_WholeLane Default__BotObjective_WholeLane", WholeLaneCDO),
+                        SDKUtils::Named("BotObjective_AttackJungleCamp Default__BotObjective_AttackJungleCamp", JungleCampCDO),
+                        SDKUtils::Named("BotObjective_Gank Default__BotObjective_Gank", GankCDO),
+                        SDKUtils::Named("Function OrionGame.BotObjective_Gank.Gank", GankFunc),
+                        SDKUtils::Named("Function OrionGame.OrionAIBot.K2_GetEnemyCharacter", GetEnemyCharacterFunc),
+                        SDKUtils::Named("BehaviorTree BT_AttackTower.BT_AttackTower", BT_AttackTower),
+                        SDKUtils::Named("BehaviorTree BT_DefendTower.BT_DefendTower", BT_DefendTower),
+                        SDKUtils::Named("BehaviorTree BT_AttackObjective.BT_AttackObjective", BT_AttackObjective),
+                        SDKUtils::Named("BehaviorTree BT_GoToObjective.BT_GoToObjective", BT_GoToObjective),
+                        SDKUtils::Named("BehaviorTree BT_Recall.BT_Recall", BT_Recall),
+                        SDKUtils::NamedClass("Class OrionGame.BotObjective_WholeLane", WLClass),
+                        SDKUtils::NamedClass("Class OrionGame.BotObjective_AttackJungleCamp", JCClass),
+                        SDKUtils::NamedClass("Class OrionGame.BotObjective_Recall", RCClass),
+                        SDKUtils::NamedClass("Class OrionGame.BotObjective_Gank", GKClass),
+                        SDKUtils::NamedClass("Class OrionGame.BotObjective", BOClass),
+                        SDKUtils::Named("EnvQuery EQS_WeightedEnemyHero.EQS_WeightedEnemyHero", HeroFocusQuery),
+                        SDKUtils::Named("EnvQuery EQS_EnemySelection_Dragon.EQS_EnemySelection_Dragon", DragonFocusQuery),
+                        SDKUtils::Named("EnvQuery EQS_EnemiesInsideTurret.EQS_EnemiesInsideTurret", InsideTurretQuery),
+                        SDKUtils::Named("EnvQuery EQS_JustMinions.EQS_JustMinions", JustMinionsQuery),
+                        SDKUtils::Named("EnvQuery EQS_TeleportLocation.EQS_TeleportLocation", RecallTeleportQuery),
+                        SDKUtils::Named("Function Engine.KismetStringLibrary.Conv_StringToName", fnConvName),
+                        SDKUtils::Named("Function Engine.DataTableFunctionLibrary.EvaluateCurveTableRow", fnEvalCurve),
+                        SDKUtils::NamedClass("Class OrionGame.OrionAICommander", CommanderClass),
+                        SDKUtils::NamedClass("Class OrionGame.BotPlaybook", PlaybookClass) });
+
 
 
                     {
@@ -4542,8 +4630,6 @@ namespace Hooking {
                                 reinterpret_cast<uintptr_t>(gameData) + 0x50);
                         }
 
-                        UFunction* fnConvName = UObject::FindObject<UFunction>("Function Engine.KismetStringLibrary.Conv_StringToName");
-                        UFunction* fnEvalCurve = UObject::FindObject<UFunction>("Function Engine.DataTableFunctionLibrary.EvaluateCurveTableRow");
                         UObject* kismetCDO = reinterpret_cast<UObject*>(SDK::UKismetStringLibrary::GetDefaultObj());
                         UObject* dataLibCDO = reinterpret_cast<UObject*>(SDK::UDataTableFunctionLibrary::GetDefaultObj());
 
@@ -4646,52 +4732,16 @@ namespace Hooking {
 
 
 
-                if (!getHealthFunc) getHealthFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionChar.GetHealth");
-                if (!getMaxHealthFunc) getMaxHealthFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionChar.GetMaxHealth");
-                if (!IsSafeToRecallFunc) IsSafeToRecallFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.IsSafeToRecall");
-                if (!PlaceWardFunc) PlaceWardFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.PlaceWard");
-                if (!StopMovementFunc) StopMovementFunc = UObject::FindObject<UFunction>("Function AIModule.AIController.StopMovement");
-                if (!IsSafeFunc) IsSafeFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.K2_IsSafeToApproachOffensiveLaneGoal");
-                if (!MoveFunc) MoveFunc = UObject::FindObject<UFunction>("Function AIModule.AIController.MoveToActor");
-                if (!MeleeLockbreakStopFn) MeleeLockbreakStopFn = UObject::FindObject<UFunction>("Function Engine.Controller.StopMovement");
-
-                if (!AttackTowerFunc) AttackTowerFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_WholeLane.AttackTower");
-                if (!DefendTowerFunc) DefendTowerFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_WholeLane.DefendTower");
-                if (!ClearCampFunc) ClearCampFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_AttackJungleCamp.ClearCamp");
-                if (!GroupAttackCampFunc) GroupAttackCampFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_AttackJungleCamp.GroupAttackCamp");
-                if (!TowerObjectiveFunc) TowerObjectiveFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_WholeLane.TowerObjective");
-                if (!RecallCDO) RecallCDO = UObject::FindObject<UObject>("BotObjective_Recall Default__BotObjective_Recall");
-                if (!GoldRecallFunc) GoldRecallFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_Recall.GoldRecall");
-                if (!IsInsideTurretFunc) IsInsideTurretFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.K2_IsInsideTurret");
-
-                if (!WholeLaneCDO) WholeLaneCDO = UObject::FindObject<UObject>("BotObjective_WholeLane Default__BotObjective_WholeLane");
-                if (!JungleCampCDO) JungleCampCDO = UObject::FindObject<UObject>("BotObjective_AttackJungleCamp Default__BotObjective_AttackJungleCamp");
-                if (!GankCDO) GankCDO = UObject::FindObject<UObject>("BotObjective_Gank Default__BotObjective_Gank");
-                if (!GankFunc) GankFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_Gank.Gank");
-                if (!GetEnemyCharacterFunc) GetEnemyCharacterFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.K2_GetEnemyCharacter");
 
 
-                if (!HeroFocusQuery) {
-                    HeroFocusQuery = UObject::FindObject<UObject>("EnvQuery EQS_WeightedEnemyHero.EQS_WeightedEnemyHero");
-                    if (HeroFocusQuery) std::cout << "[EQS] HeroFocusQuery gefunden!" << std::endl;
-                }
-                if (!DragonFocusQuery) {
-                    DragonFocusQuery = UObject::FindObject<UObject>("EnvQuery EQS_EnemySelection_Dragon.EQS_EnemySelection_Dragon");
-                    if (DragonFocusQuery) std::cout << "[EQS] DragonFocusQuery gefunden!" << std::endl;
-                }
-                if (!InsideTurretQuery) {
-                    InsideTurretQuery = UObject::FindObject<UObject>("EnvQuery EQS_EnemiesInsideTurret.EQS_EnemiesInsideTurret");
-                    if (InsideTurretQuery) std::cout << "[EQS] InsideTurretQuery gefunden!" << std::endl;
-                }
-                if (!JustMinionsQuery) {
-                    JustMinionsQuery = UObject::FindObject<UObject>("EnvQuery EQS_JustMinions.EQS_JustMinions");
-                    if (JustMinionsQuery) std::cout << "[EQS] JustMinionsQuery gefunden!" << std::endl;
-                }
 
-                if (!RecallTeleportQuery) {
-                    RecallTeleportQuery = UObject::FindObject<UObject>("EnvQuery EQS_TeleportLocation.EQS_TeleportLocation");
-                    if (RecallTeleportQuery) std::cout << "[EQS] RecallTeleportQuery gefunden!" << std::endl;
-                }
+
+                if (HeroFocusQuery) std::cout << "[EQS] HeroFocusQuery gefunden!" << std::endl;
+                if (DragonFocusQuery) std::cout << "[EQS] DragonFocusQuery gefunden!" << std::endl;
+                if (InsideTurretQuery) std::cout << "[EQS] InsideTurretQuery gefunden!" << std::endl;
+                if (JustMinionsQuery) std::cout << "[EQS] JustMinionsQuery gefunden!" << std::endl;
+
+                if (RecallTeleportQuery) std::cout << "[EQS] RecallTeleportQuery gefunden!" << std::endl;
 
                 if (!StaticConstructObject) {
                     HMODULE hExe = GetModuleHandleA(NULL);
@@ -4703,7 +4753,6 @@ namespace Hooking {
                 }
 
                 if (!CommanderObj) {
-                    UClass* CommanderClass = UObject::FindClass("Class OrionGame.OrionAICommander");
                     if (CommanderClass) {
                         for (int32_t i = 0; i < UObject::GObjects->Num(); ++i) {
                             UObject* Obj = UObject::GObjects->GetByIndex(i);
@@ -4718,7 +4767,6 @@ namespace Hooking {
                 if (CommanderObj) {
                     std::cout << "[INIT] CommanderObj=" << CommanderObj->GetFullName() << std::endl;
 
-                    UClass* PlaybookClass = UObject::FindClass("Class OrionGame.BotPlaybook");
                     if (PlaybookClass && StaticConstructObject) {
                         uint32_t* classFlags = reinterpret_cast<uint32_t*>(
                             reinterpret_cast<uintptr_t>(PlaybookClass) + 0xB4);
@@ -4776,16 +4824,6 @@ namespace Hooking {
                     std::cout << "[INIT] CommanderObj=NULL!" << std::endl;
                 }
 
-                if (!BT_AttackTower) BT_AttackTower = UObject::FindObject<UObject>("BehaviorTree BT_AttackTower.BT_AttackTower");
-                if (!BT_DefendTower) BT_DefendTower = UObject::FindObject<UObject>("BehaviorTree BT_DefendTower.BT_DefendTower");
-                if (!BT_AttackObjective) BT_AttackObjective = UObject::FindObject<UObject>("BehaviorTree BT_AttackObjective.BT_AttackObjective");
-                if (!BT_GoToObjective) BT_GoToObjective = UObject::FindObject<UObject>("BehaviorTree BT_GoToObjective.BT_GoToObjective");
-                if (!BT_Recall) BT_Recall = UObject::FindObject<UObject>("BehaviorTree BT_Recall.BT_Recall");
-                if (!WLClass) WLClass = UObject::FindClass("Class OrionGame.BotObjective_WholeLane");
-                if (!JCClass) JCClass = UObject::FindClass("Class OrionGame.BotObjective_AttackJungleCamp");
-                if (!RCClass) RCClass = UObject::FindClass("Class OrionGame.BotObjective_Recall");
-                if (!GKClass) GKClass = UObject::FindClass("Class OrionGame.BotObjective_Gank");
-                if (!BOClass) BOClass = UObject::FindClass("Class OrionGame.BotObjective");
 
                 }
             }
